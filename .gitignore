@@ -1,0 +1,33 @@
+# build output
+build/
+build-*/
+cmake-build-*/
+out/
+.cache/
+
+*.o
+*.obj
+*.exe
+*.pdb
+*.ilk
+*.dll
+*.so
+*.so.*
+*.dylib
+*.a
+*.lib
+*.exp
+
+# CMake
+CMakeCache.txt
+CMakeFiles/
+cmake_install.cmake
+CTestTestfile.cmake
+Testing/
+Makefile
+*.ninja
+.ninja_*
+
+# local-only notes and secrets (API keys, tokens)
+private_docs/
+Private_docs/
