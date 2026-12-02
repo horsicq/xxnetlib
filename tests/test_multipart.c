@@ -49,6 +49,8 @@ int main(void)
     xx_buf_t expected;
     xx_buf_t actual;
     const char *boundary;
+    size_t first_slice;
+    size_t second_slice;
     char content_type[128];
     FILE *file = fopen(g_file_name, "wb");
 
@@ -66,6 +68,7 @@ int main(void)
     boundary = xx_net_multipart_boundary(multipart);
     XX_CHECK(strncmp(boundary, "xxnetlib-", 9) == 0);
     XX_CHECK_INT(strlen(boundary), 9 + 32);
+    XX_CHECK_INT(strspn(boundary + 9, "0123456789abcdefABCDEF"), 32);
 
     snprintf(content_type, sizeof(content_type), "multipart/form-data; boundary=%s", boundary);
     XX_CHECK_STR(xx_net_multipart_content_type(multipart), content_type);
@@ -81,6 +84,7 @@ int main(void)
     XX_CHECK(xx_net_multipart_add_field(multipart, "name", "value"));
     XX_CHECK(xx_net_multipart_add_data(multipart, "blob", "a.bin", NULL, blob, sizeof(blob)));
     XX_CHECK(xx_net_multipart_add_device(multipart, "dev", "d.txt", "text/plain", memory, 2, 4));
+    XX_CHECK(xx_net_multipart_add_device(multipart, "tail", "t.txt", "text/plain", memory, 6, 4));
     XX_CHECK(xx_net_multipart_add_file(multipart, "file", g_file_name, NULL, NULL));
     XX_CHECK(xx_net_multipart_add_field(multipart, "we\"ird\r\n", "x"));
     XX_CHECK(!xx_net_multipart_add_file(multipart, "file", "does/not/exist.bin", NULL, NULL));
@@ -91,6 +95,9 @@ int main(void)
     append_part(&expected, boundary, "name=\"name\"", NULL, "value", 5);
     append_part(&expected, boundary, "name=\"blob\"; filename=\"a.bin\"", "application/octet-stream", blob, sizeof(blob));
     append_part(&expected, boundary, "name=\"dev\"; filename=\"d.txt\"", "text/plain", "VICE", 4);
+    first_slice = expected.size - 6; /* Four content bytes and the trailing CRLF. */
+    append_part(&expected, boundary, "name=\"tail\"; filename=\"t.txt\"", "text/plain", "DATA", 4);
+    second_slice = expected.size - 6;
     xx_buf_appendf(&expected, "--%s\r\nContent-Disposition: form-data; name=\"file\"; filename=\"%s\"\r\n", boundary, g_file_name);
     xx_buf_append_str(&expected, "Content-Type: application/octet-stream\r\n\r\nfile content\r\n");
     append_part(&expected, boundary, "name=\"we%22ird%0D%0A\"", NULL, "x", 1);
@@ -113,19 +120,18 @@ int main(void)
     read_all(body, 4096, &actual);
     XX_CHECK(actual.size == expected.size && memcmp(actual.data, expected.data, expected.size) == 0);
 
-    /* Random access into the middle of a device part. The body holds zero
-     * bytes, so search it as bytes rather than as a C string. */
+    /* Two slices can borrow one device. Moving between them must restore
+     * the underlying position before continuing a partial read. */
     {
-        int64_t offset = -1;
+        char byte = 0;
+        int64_t offset = (int64_t)first_slice + 1;
 
-        for (size_t i = 0; i + 4 <= expected.size; i++) {
-            if (memcmp(expected.data + i, "VICE", 4) == 0) {
-                offset = (int64_t)i + 1;
-                break;
-            }
-        }
-
-        XX_CHECK(offset > 0);
+        XX_CHECK_INT(xx_io_seek64(body, (int64_t)first_slice, XX_RT_SEEK_SET), 0);
+        XX_CHECK_INT(xx_io_read(body, &byte, 1), 1);
+        XX_CHECK_INT(byte, 'V');
+        XX_CHECK_INT(xx_io_seek64(body, (int64_t)second_slice, XX_RT_SEEK_SET), 0);
+        XX_CHECK_INT(xx_io_read(body, &byte, 1), 1);
+        XX_CHECK_INT(byte, 'D');
 
         XX_CHECK_INT(xx_io_seek64(body, offset, XX_RT_SEEK_SET), 0);
         XX_CHECK_INT(xx_io_tell(body), offset);

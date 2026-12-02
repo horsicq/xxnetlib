@@ -539,7 +539,7 @@ static xx_net_status_t xx_net_winhttp_receive(const xx_net_exchange_t *exchange,
 
     xx_mem_free(block);
 
-    if (exchange->is_head || (code == 204) || (code == 304)) {
+    if (!xx_net_response_has_body(exchange->is_head, (int)code)) {
         return XX_NET_OK;
     }
 

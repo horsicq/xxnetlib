@@ -36,7 +36,7 @@ static void usage(void)
             "  --proxy URL       use an HTTP proxy;  --noproxy  connect directly\n"
             "  --backend NAME    native, winhttp or curl\n"
             "  -v                verbose\n"
-            "Exit status: 0 success, 1 transport error, 2 HTTP status >= 400, 3 usage.\n",
+            "Exit status: 0 success, 1 transfer or output error, 2 HTTP status >= 400, 3 usage.\n",
             xx_net_version());
 }
 
@@ -63,6 +63,24 @@ static bool add_header_line(xx_net_request_t *request, const char *line)
     return xx_net_request_add_header(request, name, value, 0);
 }
 
+static bool parse_uint32(const char *text, uint32_t *value)
+{
+    char *end;
+    unsigned long long number;
+
+    if (*text < '0' || *text > '9') {
+        return false;
+    }
+
+    number = strtoull(text, &end, 10);
+    if (*end != '\0' || number > UINT32_MAX) {
+        return false;
+    }
+
+    *value = (uint32_t)number;
+    return true;
+}
+
 int main(int argc, char **argv)
 {
     xx_net_request_t request;
@@ -76,7 +94,7 @@ int main(int argc, char **argv)
     const char *output_path = NULL;
     bool show_headers = false;
     bool verbose = false;
-    int result = 0;
+    int result = 3;
     xx_net_status_t status;
 
     xx_net_request_init(&request);
@@ -91,7 +109,7 @@ int main(int argc, char **argv)
         } else if (!strcmp(arg, "-H") && next) {
             if (!add_header_line(&request, argv[++i])) {
                 fprintf(stderr, "invalid header: %s\n", argv[i]);
-                return 3;
+                goto cleanup;
             }
         } else if (!strcmp(arg, "-d") && next) {
             data = argv[++i];
@@ -103,7 +121,7 @@ int main(int argc, char **argv)
 
             if (!equals || ((size_t)(equals - field) >= sizeof(name))) {
                 fprintf(stderr, "invalid form field: %s\n", field);
-                return 3;
+                goto cleanup;
             }
 
             memcpy(name, field, (size_t)(equals - field));
@@ -117,16 +135,22 @@ int main(int argc, char **argv)
 
             if (!ok) {
                 fprintf(stderr, "cannot add form field: %s\n", field);
-                return 3;
+                goto cleanup;
             }
         } else if (!strcmp(arg, "-u") && next) {
             char *pair = argv[++i];
             char *colon = strchr(pair, ':');
 
             if (colon) *colon = '\0';
-            xx_net_request_set_basic_auth(&request, pair, colon ? colon + 1 : "");
+            if (!xx_net_request_set_basic_auth(&request, pair, colon ? colon + 1 : "")) {
+                fprintf(stderr, "cannot set basic authentication\n");
+                goto cleanup;
+            }
         } else if (!strcmp(arg, "--bearer") && next) {
-            xx_net_request_set_bearer_token(&request, argv[++i]);
+            if (!xx_net_request_set_bearer_token(&request, argv[++i])) {
+                fprintf(stderr, "cannot set bearer authentication\n");
+                goto cleanup;
+            }
         } else if (!strcmp(arg, "-o") && next) {
             output_path = argv[++i];
         } else if (!strcmp(arg, "-i")) {
@@ -134,16 +158,22 @@ int main(int argc, char **argv)
         } else if (!strcmp(arg, "-I")) {
             method = "HEAD";
             show_headers = true;
-        } else if (!strcmp(arg, "-L") && next) {
-            request.max_redirects = (uint32_t)strtoul(argv[++i], NULL, 10);
+        } else if ((!strcmp(arg, "-L") || !strcmp(arg, "--timeout")) && next) {
+            uint32_t *value = !strcmp(arg, "-L") ? &request.max_redirects : &request.timeout_ms;
+            if (!parse_uint32(argv[++i], value)) {
+                fprintf(stderr, "%s requires an integer from 0 to 4294967295\n", arg);
+                goto cleanup;
+            }
         } else if (!strcmp(arg, "-k")) {
             request.verify_tls = false;
-        } else if (!strcmp(arg, "--timeout") && next) {
-            request.timeout_ms = (uint32_t)strtoul(argv[++i], NULL, 10);
         } else if (!strcmp(arg, "--proxy") && next) {
             request.proxy_mode = XX_NET_PROXY_URL;
             xx_str_free(request.proxy);
             request.proxy = xx_str_dup(argv[++i]);
+            if (!request.proxy) {
+                fprintf(stderr, "cannot set proxy\n");
+                goto cleanup;
+            }
         } else if (!strcmp(arg, "--noproxy")) {
             request.proxy_mode = XX_NET_PROXY_NONE;
         } else if (!strcmp(arg, "--backend") && next) {
@@ -154,13 +184,13 @@ int main(int argc, char **argv)
             else if (!strcmp(name, "curl")) request.backend = XX_NET_BACKEND_CURL;
             else {
                 fprintf(stderr, "unknown backend: %s\n", name);
-                return 3;
+                goto cleanup;
             }
         } else if (!strcmp(arg, "-v")) {
             verbose = true;
         } else if ((arg[0] == '-') || url) {
             usage();
-            return 3;
+            goto cleanup;
         } else {
             url = arg;
         }
@@ -168,23 +198,29 @@ int main(int argc, char **argv)
 
     if (!url) {
         usage();
-        return 3;
+        goto cleanup;
     }
 
     if (!method) {
         method = (data || multipart) ? "POST" : "GET";
     }
 
-    xx_net_request_setup(&request, method, url);
+    if (!xx_net_request_setup(&request, method, url)) {
+        fprintf(stderr, "cannot prepare request\n");
+        goto cleanup;
+    }
 
     if (multipart) {
-        xx_net_request_set_multipart(&request, multipart);
+        if (!xx_net_request_set_multipart(&request, multipart)) {
+            fprintf(stderr, "cannot prepare multipart body\n");
+            goto cleanup;
+        }
     } else if (data && (data[0] == '@')) {
         body_device = xx_io_file_open(data + 1, "rb");
 
         if (!body_device) {
             fprintf(stderr, "cannot open %s\n", data + 1);
-            return 3;
+            goto cleanup;
         }
 
         xx_net_request_set_body_device(&request, body_device, 0, -1);
@@ -197,7 +233,7 @@ int main(int argc, char **argv)
 
         if (!output) {
             fprintf(stderr, "cannot create %s\n", output_path);
-            return 3;
+            goto cleanup;
         }
 
         request.sink = output;
@@ -227,18 +263,31 @@ int main(int argc, char **argv)
         fflush(stdout);
         _setmode(_fileno(stdout), _O_BINARY);
 #endif
-        fwrite(response.body.data, 1, response.body.size, stdout);
-        fflush(stdout);
+        if (fwrite(response.body.data, 1, response.body.size, stdout) != response.body.size) {
+            fprintf(stderr, "cannot write response to stdout\n");
+            result = 1;
+            goto cleanup;
+        }
+    }
+
+    result = 0;
+    if ((show_headers || response.body.size) && (fflush(stdout) != 0 || ferror(stdout))) {
+        fprintf(stderr, "cannot write response to stdout\n");
+        result = 1;
     }
 
     if (status != XX_NET_OK) {
         fprintf(stderr, "xxnet: %s: %s\n", xx_net_status_string(status), response.error_message);
         result = 1;
-    } else if (response.status_code >= 400) {
+    } else if (result == 0 && response.status_code >= 400) {
         result = 2;
     }
 
-    if (output) xx_io_close(output);
+cleanup:
+    if (output && xx_io_close(output) != 0) {
+        fprintf(stderr, "cannot finish writing %s\n", output_path);
+        result = 1;
+    }
     if (body_device) xx_io_close(body_device);
 
     xx_net_multipart_destroy(multipart);

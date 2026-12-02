@@ -293,9 +293,9 @@ xx_net_status_t xx_net_transfer_abort_status(const xx_net_transfer_t *transfer)
     return (transfer->abort_status != XX_NET_OK) ? transfer->abort_status : XX_NET_ERROR_BACKEND;
 }
 
-const char *xx_net_transfer_response_header(const xx_net_transfer_t *transfer, const char *name)
+const xx_net_headers_t *xx_net_transfer_response_headers(const xx_net_transfer_t *transfer)
 {
-    return xx_net_headers_get(&transfer->response->headers, name);
+    return &transfer->response->headers;
 }
 
 int xx_net_transfer_status_code(const xx_net_transfer_t *transfer)
@@ -492,6 +492,12 @@ bool xx_net_transfer_headers_done(xx_net_transfer_t *transfer)
     transfer->content_length_known = false;
     transfer->content_length = 0;
 
+    /* A HEAD or 304 Content-Length describes the selected representation.
+     * Only bodies delivered to the caller need a limit or progress record. */
+    if (transfer->follow || !xx_net_response_has_body(transfer->is_head, status_code)) {
+        return !xx_net_transfer_cancelled(transfer);
+    }
+
     length = xx_net_headers_get(&response->headers, "Content-Length");
 
     /* Transfer-Encoding takes precedence over Content-Length (RFC 9112 6.3).
@@ -508,11 +514,11 @@ bool xx_net_transfer_headers_done(xx_net_transfer_t *transfer)
         }
     }
 
-    if (!transfer->follow && !transfer->is_head && (transfer->download_level < 0)) {
+    if (transfer->download_level < 0) {
         transfer->download_level = xx_pd_enter_level(request->pd, transfer->content_length, "Downloading");
     }
 
-    if (!transfer->follow && !transfer->to_sink && request->max_body_size && (transfer->content_length > request->max_body_size)) {
+    if (!transfer->to_sink && request->max_body_size && (transfer->content_length > request->max_body_size)) {
         return xx_net_transfer_abort(transfer, XX_NET_ERROR_BODY_TOO_LARGE, "Response body exceeds the configured limit");
     }
 
@@ -764,17 +770,21 @@ xx_net_status_t xx_net_http_perform(const xx_net_request_t *request, xx_net_resp
         return xx_net_finish(response, XX_NET_ERROR_UNSUPPORTED, "The requested backend is not available");
     }
 
-    xx_net_url_init(&url);
     xx_net_url_init(&proxy);
-    xx_net_headers_init(&headers);
 
     if (request->proxy_mode == XX_NET_PROXY_URL) {
-        if (!request->proxy || (xx_net_url_parse(request->proxy, &proxy) != XX_NET_OK) || !xx_str_equals(proxy.scheme, "http")) {
-            xx_net_headers_free(&headers);
-            return xx_net_finish(response, XX_NET_ERROR_INVALID_URL, "The proxy must be an http:// URL");
+        status = request->proxy ? xx_net_url_parse(request->proxy, &proxy) : XX_NET_ERROR_INVALID_URL;
+        if (status == XX_NET_OK && !xx_str_equals(proxy.scheme, "http")) {
+            status = XX_NET_ERROR_INVALID_URL;
+        }
+        if (status != XX_NET_OK) {
+            xx_net_url_free(&proxy);
+            return xx_net_finish(response, status, status == XX_NET_ERROR_INVALID_URL ? "The proxy must be an http:// URL" : xx_net_status_string(status));
         }
     }
 
+    xx_net_url_init(&url);
+    xx_net_headers_init(&headers);
     current_url = xx_str_dup(request->url);
     method = xx_str_dup(request->method ? request->method : "GET");
     send_body = (request->body_kind != XX_NET_BODY_NONE);
@@ -890,10 +900,8 @@ xx_net_status_t xx_net_http_perform(const xx_net_request_t *request, xx_net_resp
 
             /* Some backends report a clean EOF even when the server closes
              * before its declared body length. A transport success must not
-             * publish a truncated download. Redirect bodies are discarded;
-             * HEAD, 204 and 304 responses do not carry message content. */
-            if (status == XX_NET_OK && !transfer.follow && !transfer.is_head && response->status_code != 204 && response->status_code != 304 &&
-                transfer.content_length_known && response->body_size != transfer.content_length) {
+             * publish a truncated download. */
+            if (status == XX_NET_OK && transfer.content_length_known && response->body_size != transfer.content_length) {
                 status = xx_net_transfer_fail(&transfer, XX_NET_ERROR_RECEIVE, "Incomplete response body: received %llu of %llu bytes",
                                               (unsigned long long)response->body_size, (unsigned long long)transfer.content_length);
             }
@@ -981,14 +989,20 @@ xx_net_status_t xx_net_http_get(const char *url, xx_net_response_t *response)
     xx_net_request_t request;
     xx_net_status_t status;
 
-    xx_net_request_init(&request);
-
-    if (!xx_net_request_setup(&request, "GET", url)) {
-        xx_net_request_free(&request);
-        return response ? xx_net_finish(response, url ? XX_NET_ERROR_NO_MEMORY : XX_NET_ERROR_INVALID_ARGUMENT, NULL) : XX_NET_ERROR_INVALID_ARGUMENT;
+    if (!response) {
+        return XX_NET_ERROR_INVALID_ARGUMENT;
     }
 
-    status = xx_net_http_perform(&request, response);
+    xx_net_request_init(&request);
+
+    if (xx_net_request_setup(&request, "GET", url)) {
+        status = xx_net_http_perform(&request, response);
+    } else {
+        xx_net_response_free(response);
+        status = url ? XX_NET_ERROR_NO_MEMORY : XX_NET_ERROR_INVALID_ARGUMENT;
+        xx_net_finish(response, status, url ? xx_net_status_string(status) : "No request URL");
+    }
+
     xx_net_request_free(&request);
 
     return status;

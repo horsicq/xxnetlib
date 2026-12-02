@@ -438,7 +438,8 @@ static void xx_net_append_host(xx_buf_t *buf, const xx_net_url_t *url)
     xx_buf_append_str(buf, url->host);
     if (is_ipv6) xx_buf_append_char(buf, ']');
 
-    if (url->port && (url->port != xx_net_url_default_port(url->scheme))) {
+    /* Zero can mean either an explicit :0 or an unknown scheme's default. */
+    if (url->port ? (url->port != xx_net_url_default_port(url->scheme)) : url->has_port) {
         xx_buf_appendf(buf, ":%u", (unsigned)url->port);
     }
 }

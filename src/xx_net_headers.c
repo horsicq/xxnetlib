@@ -123,38 +123,49 @@ bool xx_net_headers_add(xx_net_headers_t *headers, const char *name, const char 
     return true;
 }
 
+static size_t xx_net_headers_remove_matches(xx_net_headers_t *headers, const char *name, size_t count)
+{
+    for (size_t first = 0; first < count; first++) {
+        const xx_net_header_t *header = (const xx_net_header_t *)xx_list_at(&headers->list, first);
+        size_t removed = 0;
+
+        if (!xx_str_iequals(header->name, name)) {
+            continue;
+        }
+
+        /* The caller can supply a name or value owned by this list. Use the
+         * first match's own name and release that entry last. */
+        name = header->name;
+        for (size_t i = count; i > first; i--) {
+            header = (const xx_net_header_t *)xx_list_at(&headers->list, i - 1);
+            if (xx_str_iequals(header->name, name)) {
+                xx_list_remove_at(&headers->list, i - 1);
+                removed++;
+            }
+        }
+        return removed;
+    }
+
+    return 0;
+}
+
 bool xx_net_headers_set(xx_net_headers_t *headers, const char *name, const char *value, uint32_t flags)
 {
-    if (!headers || !xx_net_header_name_valid(name) || !xx_net_header_value_valid(value)) {
+    if (!xx_net_headers_add(headers, name, value, flags)) {
         return false;
     }
 
-    xx_net_headers_remove(headers, name);
-
-    return xx_net_headers_add(headers, name, value, flags);
+    xx_net_headers_remove_matches(headers, name, xx_list_count(&headers->list) - 1);
+    return true;
 }
 
 size_t xx_net_headers_remove(xx_net_headers_t *headers, const char *name)
 {
-    size_t removed = 0;
-    size_t i = 0;
-
     if (!headers || !name) {
         return 0;
     }
 
-    while (i < xx_list_count(&headers->list)) {
-        const xx_net_header_t *header = (const xx_net_header_t *)xx_list_at(&headers->list, i);
-
-        if (xx_str_iequals(header->name, name)) {
-            xx_list_remove_at(&headers->list, i);
-            removed++;
-        } else {
-            i++;
-        }
-    }
-
-    return removed;
+    return xx_net_headers_remove_matches(headers, name, xx_list_count(&headers->list));
 }
 
 const char *xx_net_headers_get(const xx_net_headers_t *headers, const char *name)

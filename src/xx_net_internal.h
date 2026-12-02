@@ -26,6 +26,11 @@ extern "C" {
 /* Bytes moved per read or write call by every backend. */
 #define XX_NET_IO_CHUNK 65536u
 
+/* Maximum time native socket I/O waits between cancellation checks. */
+#define XX_NET_CANCEL_POLL_MS 100u
+
+xx_net_status_t xx_net_socket_send_all_cancellable(xx_net_socket_t *socket, const void *data, size_t size, uint32_t timeout_ms, const xx_pd_struct *pd);
+
 /* Longest response header block any backend accepts. */
 #define XX_NET_MAX_HEADER_BLOCK (256u * 1024u)
 
@@ -48,6 +53,12 @@ void xx_net_trim_ows(const char **text, size_t *size);
 bool xx_net_parse_u64(const char *text, size_t size, uint64_t *value);
 
 /* ----------------------------------------------------------- exchange --- */
+
+/* Whether a final HTTP response can carry message content. */
+static inline bool xx_net_response_has_body(bool is_head, int status_code)
+{
+    return !is_head && status_code >= 200 && status_code != 204 && status_code != 304;
+}
 
 /* Everything a backend needs to send one request. */
 typedef struct xx_net_exchange_s {
@@ -91,8 +102,8 @@ bool xx_net_transfer_upload_progress(xx_net_transfer_t *transfer, uint64_t sent)
 bool xx_net_transfer_cancelled(xx_net_transfer_t *transfer);
 /* Why a callback returned false. */
 xx_net_status_t xx_net_transfer_abort_status(const xx_net_transfer_t *transfer);
-/* A field of the response block reported so far (for message framing). */
-const char *xx_net_transfer_response_header(const xx_net_transfer_t *transfer, const char *name);
+/* Fields of the current response block, in arrival order, for message framing. */
+const xx_net_headers_t *xx_net_transfer_response_headers(const xx_net_transfer_t *transfer);
 /* Status code of the response block reported so far, 0 before the first. */
 int xx_net_transfer_status_code(const xx_net_transfer_t *transfer);
 /* The request's progress structure (may be NULL). Only its stop flag may be

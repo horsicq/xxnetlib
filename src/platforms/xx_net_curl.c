@@ -17,6 +17,8 @@
  * numbers are never reused), see include/curl/curl.h.
  */
 
+#include <limits.h>
+
 #if defined(_WIN32)
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
@@ -120,6 +122,7 @@ static xx_curl_api_t g_curl;
 
 #if defined(_WIN32)
 typedef HMODULE xx_curl_module_t;
+typedef FARPROC xx_curl_symbol_t;
 
 static xx_curl_module_t xx_curl_open_module(void)
 {
@@ -138,12 +141,13 @@ static xx_curl_module_t xx_curl_open_module(void)
     return NULL;
 }
 
-static void *xx_curl_symbol(xx_curl_module_t module, const char *name)
+static xx_curl_symbol_t xx_curl_symbol(xx_curl_module_t module, const char *name)
 {
-    return (void *)GetProcAddress(module, name);
+    return GetProcAddress(module, name);
 }
 #else
 typedef void *xx_curl_module_t;
+typedef void *xx_curl_symbol_t;
 
 /* Where each platform looks, and why no name below can come from the current
  * directory:
@@ -188,17 +192,16 @@ static xx_curl_module_t xx_curl_open_module(void)
     return NULL;
 }
 
-static void *xx_curl_symbol(xx_curl_module_t module, const char *name)
+static xx_curl_symbol_t xx_curl_symbol(xx_curl_module_t module, const char *name)
 {
     return dlsym(module, name);
 }
 #endif
 
-/* Function pointers cannot be converted from void * in strict ISO C;
- * copying the bits is the portable way POSIX itself documents. */
+/* Copy the platform's symbol pointer into the corresponding libcurl function pointer. */
 #define XX_CURL_BIND(field, name)                                  \
     do {                                                           \
-        void *symbol = xx_curl_symbol(module, name);               \
+        xx_curl_symbol_t symbol = xx_curl_symbol(module, name);    \
         if (!symbol) return;                                       \
         xx_mem_copy(&g_curl.field, &symbol, sizeof(g_curl.field)); \
     } while (0)
@@ -495,13 +498,19 @@ static xx_net_status_t xx_curl_exchange(const xx_net_exchange_t *exchange, xx_ne
         g_curl.easy_setopt(curl, XX_CURLOPT_SSL_VERIFYHOST, exchange->verify_tls ? 2L : 0L);
 
         if (exchange->connect_timeout_ms) {
-            g_curl.easy_setopt(curl, XX_CURLOPT_CONNECTTIMEOUT_MS, (long)exchange->connect_timeout_ms);
+            uint32_t timeout_ms = exchange->connect_timeout_ms;
+#if LONG_MAX < UINT32_MAX
+            /* libcurl accepts milliseconds as a signed long. */
+            if (timeout_ms > LONG_MAX) timeout_ms = LONG_MAX;
+#endif
+            g_curl.easy_setopt(curl, XX_CURLOPT_CONNECTTIMEOUT_MS, (long)timeout_ms);
         }
 
         if (exchange->timeout_ms) {
             /* Abort when fewer than 1 byte/s moves for the timeout period. */
+            long seconds = 1L + (long)((exchange->timeout_ms - 1u) / 1000u);
             g_curl.easy_setopt(curl, XX_CURLOPT_LOW_SPEED_LIMIT, 1L);
-            g_curl.easy_setopt(curl, XX_CURLOPT_LOW_SPEED_TIME, (long)((exchange->timeout_ms + 999u) / 1000u));
+            g_curl.easy_setopt(curl, XX_CURLOPT_LOW_SPEED_TIME, seconds);
         }
 
         if (exchange->proxy_mode == XX_NET_PROXY_NONE) {

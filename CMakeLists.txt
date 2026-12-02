@@ -25,7 +25,7 @@ option(BUILD_SHARED_LIBS "Build xxnetlib as a shared library" OFF)
 option(XXNETLIB_WITH_WINHTTP "Build the WinHTTP backend (Windows)" ${_xxnetlib_default_winhttp})
 option(XXNETLIB_WITH_CURL "Build the libcurl backend; libcurl is loaded at run time, not linked" ${_xxnetlib_default_curl})
 option(XXNETLIB_BUILD_TESTS "Build the xxnetlib tests" ${_xxnetlib_top_level})
-option(XXNETLIB_BUILD_TESTKIT "Build the local HTTP test server used by dependent projects' tests" ${XXNETLIB_BUILD_TESTS})
+option(XXNETLIB_BUILD_TESTKIT "Build the local HTTP test server even when xxnetlib's own tests are disabled" ${XXNETLIB_BUILD_TESTS})
 option(XXNETLIB_BUILD_CLI "Build the xxnet command-line client" ${_xxnetlib_top_level})
 option(XXNETLIB_ONLINE_TESTS "Also register tests that need internet access" OFF)
 option(XXNETLIB_INSTALL "Generate install rules" ${_xxnetlib_top_level})
@@ -41,7 +41,7 @@ set(XXNETLIB_XXFCLIB_SOURCE_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../xxfclib" CACHE P
 
 # The xxfclib target to link. A parent that links a narrower xxfclib archive
 # (for example xxfclib::die_engine, which already holds every module this
-# library uses: buf, io, json, list, memory, pd, rt, strings, sha) names it
+# library uses: buf, data, io, json, list, memory, pd, rt, strings) names it
 # here, so its programs do not end up with two archives built from the same
 # sources. It must exist before this directory is added.
 set(XXNETLIB_XXFCLIB_TARGET "xxfclib::xxfclib" CACHE STRING "xxfclib target that xxnetlib links")
@@ -122,7 +122,7 @@ else()
 endif()
 
 if(WIN32)
-    target_link_libraries(xxnetlib PRIVATE ws2_32)
+    target_link_libraries(xxnetlib PRIVATE ws2_32 bcrypt)
     if(XXNETLIB_WITH_WINHTTP)
         target_link_libraries(xxnetlib PRIVATE winhttp)
     endif()
@@ -144,7 +144,7 @@ else()
 endif()
 
 # --- Test kit: a local HTTP server for offline tests -------------------------
-if(XXNETLIB_BUILD_TESTKIT AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/support/xx_net_test_server.c")
+if(XXNETLIB_BUILD_TESTKIT OR XXNETLIB_BUILD_TESTS)
     add_library(xxnetlib_testkit STATIC
         tests/support/xx_net_test_server.c
         tests/support/xx_net_test_server.h
@@ -163,7 +163,7 @@ if(XXNETLIB_BUILD_TESTKIT AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/support/
 endif()
 
 # --- Tests -------------------------------------------------------------------
-if(XXNETLIB_BUILD_TESTS AND TARGET xxnetlib_testkit)
+if(XXNETLIB_BUILD_TESTS)
     enable_testing()
     foreach(_suite url encode json multipart http)
         add_executable(xxnetlib_test_${_suite} tests/test_${_suite}.c)
@@ -193,6 +193,10 @@ if(XXNETLIB_BUILD_CLI AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tools/xxnet_cli.c"
     endif()
     if(XXNETLIB_INSTALL)
         install(TARGETS xxnet RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
+    endif()
+    if(XXNETLIB_BUILD_TESTS)
+        add_test(NAME xxnetlib_cli COMMAND ${CMAKE_COMMAND}
+            "-DXXNET=$<TARGET_FILE:xxnet>" -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_cli.cmake")
     endif()
 endif()
 

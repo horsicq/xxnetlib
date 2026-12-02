@@ -29,7 +29,8 @@ typedef struct xx_net_socket_s xx_net_socket_t;
 
 /**
  * @brief Resolve @p host and connect to the first address that accepts
- *        within @p timeout_ms (IPv4 and IPv6 are both tried).
+ *        within @p timeout_ms (IPv4 and IPv6 are both tried). The timeout
+ *        starts after synchronous name resolution completes.
  * @param error_message Optional buffer for a description of a failure.
  */
 XXNET_API xx_net_status_t xx_net_tcp_connect(const char *host, uint16_t port, uint32_t timeout_ms, xx_net_socket_t **socket_out, char *error_message,

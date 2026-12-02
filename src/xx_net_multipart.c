@@ -2,11 +2,20 @@
  * SPDX-License-Identifier: MIT
  */
 
-#include "xx_net_internal.h"
-#include "xxfclib/algo/sha/xx_sha.h"
-#include "xxfclib/data/xx_data.h"
+#if defined(_WIN32)
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#include <bcrypt.h>
+#else
+#include <errno.h>
+#include <fcntl.h>
+#include <unistd.h>
+#endif
 
-#include <time.h>
+#include "xx_net_internal.h"
+#include "xxfclib/data/xx_data.h"
 
 /*
  * The body is a sequence of segments:
@@ -28,7 +37,6 @@ typedef struct xx_net_part_s {
     xx_io_device *device; /* Content read from a device instead. */
     int64_t offset;
     int64_t size;
-    int64_t cursor; /* Device position after the last read, -1 unknown. */
     bool owns_device;
 } xx_net_part_t;
 
@@ -159,19 +167,17 @@ static ssize_t xx_net_multipart_read_cb(xx_io_device *self, void *buffer, size_t
                 int64_t wanted = device_part->offset + local;
                 ssize_t got;
 
-                if ((device_part->cursor != wanted) && (xx_io_seek64(device_part->device, wanted, XX_RT_SEEK_SET) != 0)) {
+                if ((xx_io_tell(device_part->device) != wanted) && (xx_io_seek64(device_part->device, wanted, XX_RT_SEEK_SET) != 0)) {
                     return done ? (ssize_t)done : -1;
                 }
 
                 got = xx_io_read(device_part->device, out + done, take);
 
                 if (got <= 0) {
-                    device_part->cursor = -1;
                     return done ? (ssize_t)done : -1;
                 }
 
                 take = (size_t)got;
-                device_part->cursor = wanted + got;
             } else {
                 xx_mem_copy(out + done, source + local, take);
             }
@@ -246,31 +252,40 @@ static int xx_net_multipart_close_cb(xx_io_device *self)
 
 /* --- Construction -------------------------------------------------------- */
 
-static void xx_net_make_boundary(xx_net_multipart_t *multipart)
+static bool xx_net_make_boundary(xx_net_multipart_t *multipart)
 {
-    static volatile uint32_t counter;
-    uint8_t digest[XX_SHA256_DIGEST_SIZE];
-    struct {
-        long long clock;
-        long long now;
-        const void *self;
-        uint32_t counter;
-        int random[4];
-    } seed;
+    uint8_t bytes[16];
 
-    xx_mem_zero(&seed, sizeof(seed));
-    seed.clock = xx_rt_clock_ms();
-    seed.now = (long long)time(NULL);
-    seed.self = multipart;
-    seed.counter = ++counter;
+#if defined(_WIN32)
+    if (!BCRYPT_SUCCESS(BCryptGenRandom(NULL, bytes, sizeof(bytes), BCRYPT_USE_SYSTEM_PREFERRED_RNG))) {
+        return false;
+    }
+#else
+    size_t filled = 0;
+    int fd;
 
-    for (size_t i = 0; i < 4; i++) {
-        seed.random[i] = xx_rt_rand();
+    do {
+        fd = open("/dev/urandom", O_RDONLY | O_CLOEXEC);
+    } while (fd < 0 && errno == EINTR);
+    if (fd < 0) {
+        return false;
     }
 
-    xx_sha256_memory(&seed, sizeof(seed), digest);
+    while (filled < sizeof(bytes)) {
+        ssize_t got = read(fd, bytes + filled, sizeof(bytes) - filled);
+
+        if (got < 0 && errno == EINTR) continue;
+        if (got <= 0) break;
+        filled += (size_t)got;
+    }
+    close(fd);
+    if (filled != sizeof(bytes)) {
+        return false;
+    }
+#endif
+
     xx_rt_memcpy(multipart->boundary, "xxnetlib-", 9);
-    xx_data_to_hex(digest, 16, multipart->boundary + 9, sizeof(multipart->boundary) - 9);
+    return xx_data_to_hex(bytes, sizeof(bytes), multipart->boundary + 9, sizeof(multipart->boundary) - 9);
 }
 
 xx_net_multipart_t *xx_net_multipart_create(void)
@@ -281,8 +296,12 @@ xx_net_multipart_t *xx_net_multipart_create(void)
         return NULL;
     }
 
+    if (!xx_net_make_boundary(multipart)) {
+        xx_mem_free(multipart);
+        return NULL;
+    }
+
     xx_list_init(&multipart->parts, sizeof(xx_net_part_t), xx_net_part_release);
-    xx_net_make_boundary(multipart);
     xx_rt_snprintf(multipart->closing, sizeof(multipart->closing), "--%s--\r\n", multipart->boundary);
     multipart->closing_size = xx_str_len(multipart->closing);
     multipart->content_type = xx_str_concat("multipart/form-data; boundary=", multipart->boundary);
@@ -358,7 +377,6 @@ static bool xx_net_multipart_add_part(xx_net_multipart_t *multipart, const char 
     xx_buf_append_str(&header, "\r\n");
 
     part->header = xx_buf_detach(&header, &part->header_size);
-    part->cursor = -1;
 
     if (!part->header || !xx_list_append(&multipart->parts, part)) {
         return false;

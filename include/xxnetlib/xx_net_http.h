@@ -94,8 +94,9 @@ typedef struct xx_net_request_s {
     int64_t body_device_size;     /**< -1: up to the end of the device. */
     xx_io_device *sink;           /**< When set, a 2xx body is written here instead of xx_net_response_t::body. */
     uint64_t max_body_size;       /**< Limit for a body kept in memory; 0 = unlimited. */
-    uint32_t connect_timeout_ms;  /**< Name resolution plus TCP/TLS connect; 0 = none. */
-    uint32_t timeout_ms;          /**< Longest wait for any single send or receive; 0 = none. WinHTTP rounds up to whole seconds. */
+    uint32_t connect_timeout_ms;  /**< Connection timeout in ms. Native TCP starts it after DNS. Curl caps it at LONG_MAX ms.
+                                   *   With 0, curl uses its default and the other backends wait indefinitely. */
+    uint32_t timeout_ms;          /**< Send/receive inactivity timeout in ms. 0 disables it. Curl rounds up to whole seconds. */
     uint32_t max_redirects;       /**< 0 returns 3xx responses to the caller unchanged. */
     bool allow_insecure_redirect; /**< Follow an https:// to http:// redirect. */
     bool verify_tls;              /**< Verify the server certificate and host name (default true). */

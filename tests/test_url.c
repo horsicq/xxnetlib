@@ -132,6 +132,17 @@ static void test_parse(void)
     XX_CHECK_STR(text, "example.com");
     xx_net_free(text);
 
+    XX_CHECK_INT(xx_net_url_parse("http://example.com:0/", &url), XX_NET_OK);
+    text = xx_net_url_to_string(&url, true);
+    XX_CHECK_STR(text, "http://example.com:0/");
+    xx_net_free(text);
+    text = xx_net_url_authority(&url);
+    XX_CHECK_STR(text, "example.com:0");
+    xx_net_free(text);
+
+    check_resolve("custom://example.com:0/a", "b", "custom://example.com:0/b");
+    check_resolve("custom://example.com/a", "b", "custom://example.com/b");
+
     XX_CHECK_INT(xx_net_url_parse("http://[::1]:8080/", &url), XX_NET_OK);
     XX_CHECK_STR(url.host, "::1");
     XX_CHECK_INT(url.port, 8080);

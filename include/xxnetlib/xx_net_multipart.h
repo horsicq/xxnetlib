@@ -27,7 +27,7 @@ extern "C" {
 
 typedef struct xx_net_multipart_s xx_net_multipart_t;
 
-/** @brief Create an empty body with a fresh random boundary. */
+/** @brief Create an empty body with a fresh random boundary, or return NULL on failure. */
 XXNET_API xx_net_multipart_t *xx_net_multipart_create(void);
 
 /** @brief Destroy the body, its device and every file it opened. Safe with NULL. */

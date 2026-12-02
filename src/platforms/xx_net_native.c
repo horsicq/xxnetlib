@@ -12,8 +12,6 @@
 
 #include "../xx_net_internal.h"
 
-/* Waits are cut into slices this long so cancellation is noticed promptly. */
-#define XX_NET_NATIVE_SLICE_MS 100u
 #define XX_NET_NATIVE_MAX_LINE 8192u
 
 typedef struct xx_net_native_s {
@@ -49,7 +47,7 @@ static xx_net_status_t xx_net_native_fill(xx_net_native_t *native)
 
     for (;;) {
         size_t got = 0;
-        uint32_t slice = XX_NET_NATIVE_SLICE_MS;
+        uint32_t slice = XX_NET_CANCEL_POLL_MS;
         xx_net_status_t status;
 
         if (xx_net_transfer_cancelled(native->transfer)) {
@@ -343,29 +341,65 @@ static xx_net_status_t xx_net_native_read_chunked(xx_net_native_t *native)
     return status;
 }
 
-static bool xx_net_native_is_chunked(const char *transfer_encoding)
+static xx_net_status_t xx_net_native_read_body(xx_net_native_t *native)
 {
-    const char *last;
-    size_t size;
+    const xx_net_headers_t *headers = xx_net_transfer_response_headers(native->transfer);
+    const char *length_text;
 
-    if (!transfer_encoding) {
-        return false;
+    /* Transfer-Encoding can span several fields. Its final coding determines
+     * the framing and takes precedence over any Content-Length. */
+    for (size_t i = xx_net_headers_count(headers); i > 0; i--) {
+        const xx_net_header_t *header = xx_net_headers_at(headers, i - 1);
+
+        if (xx_str_iequals(header->name, "Transfer-Encoding")) {
+            const char *last = xx_str_rchr(header->value, ',');
+            const char *coding = last ? last + 1 : header->value;
+            size_t size = xx_str_len(coding);
+
+            xx_net_trim_ows(&coding, &size);
+
+            return xx_net_ascii_iequals_n(coding, size, "chunked") ? xx_net_native_read_chunked(native) : xx_net_native_read_to_close(native);
+        }
     }
 
-    /* The last coding decides: "gzip, chunked" is chunked. */
-    last = xx_str_rchr(transfer_encoding, ',');
-    last = last ? (last + 1) : transfer_encoding;
-    size = xx_str_len(last);
-    xx_net_trim_ows(&last, &size);
+    length_text = xx_net_headers_get(headers, "Content-Length");
 
-    return xx_net_ascii_iequals_n(last, size, "chunked");
+    if (length_text) {
+        uint64_t length;
+        size_t size = xx_str_len(length_text);
+
+        xx_net_trim_ows(&length_text, &size);
+
+        if (!xx_net_parse_u64(length_text, size, &length)) {
+            return xx_net_transfer_fail(native->transfer, XX_NET_ERROR_PROTOCOL, "Invalid Content-Length");
+        }
+
+        return xx_net_native_read_fixed(native, length);
+    }
+
+    return xx_net_native_read_to_close(native);
+}
+
+static xx_net_status_t xx_net_native_send(xx_net_native_t *native, const void *data, size_t size, const char *part)
+{
+    uint32_t timeout = native->timeout_ms ? native->timeout_ms : XX_NET_WAIT_INFINITE;
+    xx_net_status_t status = xx_net_socket_send_all_cancellable(native->socket, data, size, timeout, xx_net_transfer_pd(native->transfer));
+
+    if (status == XX_NET_ERROR_CANCELLED) {
+        return xx_net_transfer_fail(native->transfer, status, "Cancelled");
+    }
+
+    if (status != XX_NET_OK) {
+        return xx_net_transfer_fail(native->transfer, status, "Sending the request %s failed", part);
+    }
+
+    return XX_NET_OK;
 }
 
 static xx_net_status_t xx_net_native_send_request(xx_net_native_t *native, const xx_net_exchange_t *exchange, bool via_proxy)
 {
     xx_buf_t head;
     xx_net_status_t status;
-    uint32_t timeout = native->timeout_ms ? native->timeout_ms : XX_NET_WAIT_INFINITE;
 
     xx_buf_init(&head);
     xx_buf_appendf(&head, "%s %s HTTP/1.1\r\nHost: %s\r\n", exchange->method, via_proxy ? exchange->url_text : exchange->request_target, exchange->authority);
@@ -390,11 +424,11 @@ static xx_net_status_t xx_net_native_send_request(xx_net_native_t *native, const
         return XX_NET_ERROR_NO_MEMORY;
     }
 
-    status = xx_net_socket_send_all(native->socket, head.data, head.size, timeout);
+    status = xx_net_native_send(native, head.data, head.size, "header");
     xx_buf_free(&head);
 
     if (status != XX_NET_OK) {
-        return xx_net_transfer_fail(native->transfer, status, "Sending the request header failed");
+        return status;
     }
 
     if (exchange->body_size) {
@@ -411,10 +445,10 @@ static xx_net_status_t xx_net_native_send_request(xx_net_native_t *native, const
                 return xx_net_transfer_fail(native->transfer, XX_NET_ERROR_IO, "The request body ended early");
             }
 
-            status = xx_net_socket_send_all(native->socket, native->buffer, read, timeout);
+            status = xx_net_native_send(native, native->buffer, read, "body");
 
             if (status != XX_NET_OK) {
-                return xx_net_transfer_fail(native->transfer, status, "Sending the request body failed");
+                return status;
             }
 
             sent += read;
@@ -500,33 +534,14 @@ static xx_net_status_t xx_net_native_exchange(const xx_net_exchange_t *exchange,
             /* 1xx responses are interim: another status line follows. */
         } while ((code >= 100) && (code < 200) && (code != 101));
 
-        if ((status != XX_NET_OK) && (send_status != XX_NET_OK)) {
-            /* No usable answer after a failed send: report the send error. */
+        if ((status != XX_NET_OK) && (status != XX_NET_ERROR_CANCELLED) && (send_status != XX_NET_OK)) {
+            /* Prefer the failed send unless the caller cancelled while waiting for the answer. */
             status = send_status;
         } else if (status == XX_NET_OK) {
             if (!xx_net_transfer_headers_done(transfer)) {
                 status = xx_net_transfer_abort_status(transfer);
-            } else if (exchange->is_head || (code == 204) || (code == 304) || (code < 200)) {
-                status = XX_NET_OK;
-            } else if (xx_net_native_is_chunked(xx_net_transfer_response_header(transfer, "Transfer-Encoding"))) {
-                status = xx_net_native_read_chunked(native);
-            } else {
-                const char *length_text = xx_net_transfer_response_header(transfer, "Content-Length");
-
-                if (length_text) {
-                    uint64_t length = 0;
-                    size_t size = xx_str_len(length_text);
-
-                    xx_net_trim_ows(&length_text, &size);
-
-                    if (!xx_net_parse_u64(length_text, size, &length)) {
-                        status = xx_net_transfer_fail(transfer, XX_NET_ERROR_PROTOCOL, "Invalid Content-Length");
-                    } else {
-                        status = xx_net_native_read_fixed(native, length);
-                    }
-                } else {
-                    status = xx_net_native_read_to_close(native);
-                }
+            } else if (xx_net_response_has_body(exchange->is_head, code)) {
+                status = xx_net_native_read_body(native);
             }
         }
     }

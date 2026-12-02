@@ -46,6 +46,31 @@ static size_t count_headers(const xx_net_headers_t *headers, const char *name)
     return count;
 }
 
+static void test_header_replacement(void)
+{
+    xx_net_headers_t headers;
+    const xx_net_header_t *header;
+
+    xx_net_headers_init(&headers);
+    XX_CHECK(xx_net_headers_add(&headers, "X-Mode", "brief", 0));
+    XX_CHECK(xx_net_headers_add(&headers, "X-Other", "keep", 0));
+    XX_CHECK(xx_net_headers_add(&headers, "x-mode", "full", 0));
+    header = xx_net_headers_at(&headers, 0);
+    XX_CHECK(header && xx_net_headers_set(&headers, header->name, header->value, XX_NET_HEADER_SENSITIVE));
+
+    XX_CHECK_INT(xx_net_headers_count(&headers), 2);
+    header = xx_net_headers_at(&headers, 1);
+    XX_CHECK(header && header->flags == XX_NET_HEADER_SENSITIVE);
+    XX_CHECK_STR(xx_net_headers_get(&headers, "X-Mode"), "brief");
+
+    XX_CHECK(xx_net_headers_add(&headers, "x-mode", "more", 0));
+    header = xx_net_headers_at(&headers, 1);
+    XX_CHECK(header && xx_net_headers_remove(&headers, header->name) == 2);
+    XX_CHECK_INT(xx_net_headers_count(&headers), 1);
+    XX_CHECK_STR(xx_net_headers_get(&headers, "X-Other"), "keep");
+    xx_net_headers_free(&headers);
+}
+
 static void fill_pattern(xx_buf_t *buf, size_t size)
 {
     for (size_t i = 0; i < size; i++) {
@@ -76,6 +101,16 @@ static void handler(void *user, const xx_net_test_request_t *request, xx_net_tes
         xx_buf_append(&response->body, state->pattern.data, state->pattern.size);
         response->framing = xx_net_test_path_is(request, "/close") ? XX_NET_TEST_FRAMING_CLOSE : XX_NET_TEST_FRAMING_CHUNKED;
         response->chunk_size = 7000;
+    } else if (xx_net_test_path_is(request, "/coded-close") || xx_net_test_path_is(request, "/coded-chunked")) {
+        xx_net_test_respond(response, 200, "text/plain", "coded data");
+        xx_net_headers_add(&response->headers, "Transfer-Encoding", "x-test", 0);
+
+        if (xx_net_test_path_is(request, "/coded-close")) {
+            response->framing = XX_NET_TEST_FRAMING_CLOSE;
+            xx_net_headers_add(&response->headers, "Content-Length", "1", 0);
+        } else {
+            response->framing = XX_NET_TEST_FRAMING_CHUNKED;
+        }
     } else if (xx_net_test_path_is(request, "/missing")) {
         xx_net_test_respond(response, 404, "text/plain", "not found");
     } else if (xx_net_test_path_is(request, "/truncated")) {
@@ -296,6 +331,18 @@ static void test_framing(xx_net_backend_t backend)
     XX_CHECK(body_equals(&response, g_main.pattern.data, g_main.pattern.size));
     xx_net_request_free(&request);
 
+    if (backend == XX_NET_BACKEND_NATIVE) {
+        make_request(&request, backend, "GET", "/coded-close");
+        XX_CHECK_INT(run(&request, &response), XX_NET_OK);
+        XX_CHECK(body_equals(&response, "coded data", 10));
+        xx_net_request_free(&request);
+
+        make_request(&request, backend, "GET", "/coded-chunked");
+        XX_CHECK_INT(run(&request, &response), XX_NET_OK);
+        XX_CHECK(body_equals(&response, "coded data", 10));
+        xx_net_request_free(&request);
+    }
+
     make_request(&request, backend, "GET", "/big");
     XX_CHECK_INT(run(&request, &response), XX_NET_OK);
     XX_CHECK_INT(response.body.size, 1024 * 1024);
@@ -309,13 +356,17 @@ static void test_framing(xx_net_backend_t backend)
 
     /* These lengths describe a representation, not bytes on the wire. */
     make_request(&request, backend, "HEAD", "/truncated");
+    request.max_body_size = 1;
     XX_CHECK_INT(run(&request, &response), XX_NET_OK);
     XX_CHECK_INT(response.body_size, 0);
+    XX_CHECK_STR(xx_net_response_header(&response, "Content-Length"), "100");
     xx_net_request_free(&request);
     make_request(&request, backend, "GET", "/notmodified");
+    request.max_body_size = 1;
     XX_CHECK_INT(run(&request, &response), XX_NET_OK);
     XX_CHECK_INT(response.status_code, 304);
     XX_CHECK_INT(response.body_size, 0);
+    XX_CHECK_STR(xx_net_response_header(&response, "Content-Length"), "100");
     xx_net_request_free(&request);
 
     xx_net_response_free(&response);
@@ -682,6 +733,51 @@ static void test_failures(xx_net_backend_t backend)
     xx_net_response_free(&response);
 }
 
+static void test_stalled_upload(void)
+{
+    const size_t size = 16u * 1024u * 1024u;
+    xx_net_socket_t *listener = NULL;
+    xx_net_request_t request;
+    xx_net_response_t response;
+    xx_pd_struct pd = xx_pd_init();
+    xx_net_test_stopper_t *stopper;
+    progress_t progress = {0};
+    char url[64];
+    void *data = calloc(size, 1);
+
+    /* A loopback listener completes the TCP handshake but never drains the upload. */
+    XX_CHECK_INT(xx_net_tcp_listen("127.0.0.1", 0, 1, &listener), XX_NET_OK);
+    XX_CHECK(data != NULL);
+    if (listener && data) {
+        snprintf(url, sizeof(url), "http://127.0.0.1:%u/", (unsigned)xx_net_socket_local_port(listener));
+        xx_net_request_init(&request);
+        xx_net_response_init(&response);
+        xx_net_request_setup(&request, "POST", url);
+        xx_net_request_set_body(&request, data, size);
+        request.backend = XX_NET_BACKEND_NATIVE;
+        request.proxy_mode = XX_NET_PROXY_NONE;
+        request.timeout_ms = 3000;
+        request.pd = &pd;
+        stopper = xx_net_test_stop_later(&pd, 300);
+        XX_CHECK(stopper != NULL);
+        if (stopper) {
+            long long started = xx_rt_clock_ms();
+            xx_pd_observer previous = xx_pd_set_observer(&pd, observe, &progress);
+            XX_CHECK_INT(xx_net_http_perform(&request, &response), XX_NET_ERROR_CANCELLED);
+            xx_pd_set_observer(previous.progress, previous.callback, previous.user_data);
+            XX_CHECK(xx_rt_clock_ms() - started < 2000);
+            XX_CHECK(progress.max_upload > 0 && progress.max_upload < size);
+            XX_CHECK_STR(response.error_message, "Cancelled");
+            xx_net_test_stop_join(stopper);
+        }
+        xx_net_request_free(&request);
+        xx_net_response_free(&response);
+    }
+
+    xx_net_socket_close(listener);
+    free(data);
+}
+
 static void test_refused(xx_net_backend_t backend)
 {
     xx_net_request_t request;
@@ -722,6 +818,7 @@ static void run_backend(xx_net_backend_t backend)
     test_auth_url(backend);
     test_sink(backend);
     test_failures(backend);
+    if (backend == XX_NET_BACKEND_NATIVE) test_stalled_upload();
     test_refused(backend);
     printf("  %s: %d failure(s)\n", xx_net_backend_name(backend), g_xx_check_failures - before);
 }
@@ -758,6 +855,8 @@ static void test_arguments(void)
     xx_net_request_setup(&request, "GET", "http://127.0.0.1/");
     request.proxy_mode = XX_NET_PROXY_URL;
     XX_CHECK_INT(xx_net_http_perform(&request, &response), XX_NET_ERROR_INVALID_URL);
+    request.proxy = xx_str_dup("https://proxy.example/");
+    XX_CHECK_INT(xx_net_http_perform(&request, &response), XX_NET_ERROR_INVALID_URL);
 
     request.proxy_mode = XX_NET_PROXY_NONE;
     xx_net_request_set_body_device(&request, NULL, 0, -1);
@@ -792,6 +891,14 @@ static void test_helpers(void)
     snprintf(url, sizeof(url), "%s/hello", g_base);
     XX_CHECK_INT(xx_net_http_get(url, &response), XX_NET_OK);
     XX_CHECK(body_equals(&response, "Hello, world", 12));
+    XX_CHECK_INT(xx_net_http_get(NULL, &response), XX_NET_ERROR_INVALID_ARGUMENT);
+    XX_CHECK_INT(response.error, XX_NET_ERROR_INVALID_ARGUMENT);
+    XX_CHECK_INT(response.status_code, 0);
+    XX_CHECK(response.url == NULL);
+    XX_CHECK_INT(response.body_size, 0);
+    XX_CHECK_INT(response.body.size, 0);
+    XX_CHECK_INT(xx_net_headers_count(&response.headers), 0);
+    XX_CHECK_STR(response.error_message, "No request URL");
     xx_net_response_free(&response);
 
     XX_CHECK(xx_net_http_url_exists(url));
@@ -1002,6 +1109,7 @@ int main(void)
     xx_net_test_server_t *main_server;
     xx_net_test_server_t *other_server;
 
+    test_header_replacement();
     state_init(&g_main, "main");
     state_init(&g_other, "other");
 

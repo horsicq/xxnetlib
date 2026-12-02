@@ -13,6 +13,7 @@
 #include <arpa/inet.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <limits.h>
 #include <netdb.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
@@ -198,6 +199,10 @@ static int xx_net_wait_fd(xx_net_fd_t fd, bool for_write, uint32_t timeout_ms)
         if (timeout_ms != XX_NET_WAIT_INFINITE) {
             long long left = deadline - xx_rt_clock_ms();
 
+            if (left > INT_MAX) {
+                left = INT_MAX;
+            }
+
             wait = (left > 0) ? (int)left : 0;
         }
 
@@ -212,6 +217,10 @@ static int xx_net_wait_fd(xx_net_fd_t fd, bool for_write, uint32_t timeout_ms)
             }
 
             return -1;
+        }
+
+        if ((result == 0) && (xx_rt_clock_ms() < deadline)) {
+            continue;
         }
 
         return (result > 0) ? 1 : 0;
@@ -462,7 +471,12 @@ xx_net_status_t xx_net_tcp_accept(xx_net_socket_t *listener, uint32_t timeout_ms
         return XX_NET_ERROR_BACKEND;
     }
 
-    xx_net_set_nonblocking(fd);
+    if (!xx_net_set_nonblocking(fd)) {
+        xx_net_close_fd(fd);
+        xx_net_cleanup();
+        return XX_NET_ERROR_CONNECT;
+    }
+
     xx_net_configure(fd);
     *socket_out = xx_net_wrap(fd);
 
@@ -495,9 +509,10 @@ uint16_t xx_net_socket_local_port(const xx_net_socket_t *socket)
     return 0;
 }
 
-xx_net_status_t xx_net_socket_send_all(xx_net_socket_t *socket, const void *data, size_t size, uint32_t timeout_ms)
+xx_net_status_t xx_net_socket_send_all_cancellable(xx_net_socket_t *socket, const void *data, size_t size, uint32_t timeout_ms, const xx_pd_struct *pd)
 {
     const char *bytes = (const char *)data;
+    long long deadline = -1;
 
     if (!socket || (!data && size)) {
         return XX_NET_ERROR_INVALID_ARGUMENT;
@@ -505,6 +520,13 @@ xx_net_status_t xx_net_socket_send_all(xx_net_socket_t *socket, const void *data
 
     while (size) {
         int chunk = (size > 0x40000000u) ? 0x40000000 : (int)size;
+        uint32_t wait = timeout_ms;
+        int ready;
+
+        if (pd && xx_pd_is_stopped(pd)) {
+            return XX_NET_ERROR_CANCELLED;
+        }
+
 #if defined(_WIN32)
         int sent = send(socket->fd, bytes, chunk, 0);
 #else
@@ -514,6 +536,7 @@ xx_net_status_t xx_net_socket_send_all(xx_net_socket_t *socket, const void *data
         if (sent > 0) {
             bytes += sent;
             size -= (size_t)sent;
+            deadline = -1;
             continue;
         }
 
@@ -529,14 +552,38 @@ xx_net_status_t xx_net_socket_send_all(xx_net_socket_t *socket, const void *data
             }
         }
 
-        switch (xx_net_wait_fd(socket->fd, true, timeout_ms)) {
-            case 0: return XX_NET_ERROR_TIMEOUT;
-            case 1: break;
-            default: return XX_NET_ERROR_SEND;
+        if (pd) {
+            wait = XX_NET_CANCEL_POLL_MS;
+            if (timeout_ms != XX_NET_WAIT_INFINITE) {
+                long long now = xx_rt_clock_ms();
+
+                if (deadline < 0) {
+                    deadline = now + timeout_ms;
+                }
+                if (now >= deadline) {
+                    return XX_NET_ERROR_TIMEOUT;
+                }
+                if (deadline - now < wait) {
+                    wait = (uint32_t)(deadline - now);
+                }
+            }
+        }
+
+        ready = xx_net_wait_fd(socket->fd, true, wait);
+        if (ready < 0) {
+            return XX_NET_ERROR_SEND;
+        }
+        if (!ready && !pd) {
+            return XX_NET_ERROR_TIMEOUT;
         }
     }
 
     return XX_NET_OK;
+}
+
+xx_net_status_t xx_net_socket_send_all(xx_net_socket_t *socket, const void *data, size_t size, uint32_t timeout_ms)
+{
+    return xx_net_socket_send_all_cancellable(socket, data, size, timeout_ms, NULL);
 }
 
 xx_net_status_t xx_net_socket_recv(xx_net_socket_t *socket, void *buffer, size_t size, uint32_t timeout_ms, size_t *received)
